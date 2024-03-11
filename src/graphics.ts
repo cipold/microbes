@@ -122,15 +122,32 @@ export class Graphics {
 	static getMicrobeTexture(renderer: AbstractRenderer, tsf: number) {
 		const g = new PIXI.Graphics();
 
-		// Head
-		g.lineStyle(2 / 5 * tsf, 0xff0000, 1.0);
-		g.moveTo(0, 0);
-		g.lineTo(2 / 5 * tsf, 0);
+		function centerFeature(width: number, length: number, position: number, color: number) {
+			g.lineStyle(width * tsf, color, 1.0);
+			g.moveTo((position - 0.5 * length) * tsf, 0);
+			g.lineTo((position + 0.5 * length) * tsf, 0);
+		}
+
+		function symmetricFeature(width: number, length: number, position: number, distance: number, color: number) {
+			g.lineStyle(width * tsf, color, 1.0);
+			g.moveTo((position - 0.5 * length) * tsf, -0.5 * distance * tsf);
+			g.lineTo((position + 0.5 * length) * tsf, -0.5 * distance * tsf);
+			g.moveTo((position - 0.5 * length) * tsf, 0.5 * distance * tsf);
+			g.lineTo((position + 0.5 * length) * tsf, 0.5 * distance * tsf);
+		}
+
+		// Nose
+		centerFeature(2 / 5, 2 / 5, 1 / 5, 0xff0000)
+		symmetricFeature(0.25 / 5, 0.25 / 5, 1.75 / 5, 1.25 / 5, 0xb00000)
 
 		// Body
-		g.lineStyle(3 / 5 * tsf, 0x00ff00, 1.0);
-		g.moveTo(0, 0);
-		g.lineTo(-3 / 5 * tsf, 0);
+		centerFeature(3 / 5, 3 / 5, -1.5 / 5, 0x00ff00)
+		centerFeature(2 / 5, 2 / 5, -1.5 / 5, 0x90e000)
+
+		// Eyes
+		symmetricFeature(1.2 / 5, 1.2 / 5, 0 / 5, 1.3 / 5, 0xffffff)
+		symmetricFeature(0.5 / 5, 0.5 / 5, 0.35 / 5, 0.9 / 5, 0x000000)
+
 
 		return renderer.generateTexture(g);
 	}
