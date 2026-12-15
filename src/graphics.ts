@@ -1,7 +1,6 @@
 import * as PIXI from 'pixi.js'
-import {AbstractRenderer} from 'pixi.js'
-import {Food} from "./food";
-import {Microbe} from "./microbe";
+import type {Food} from "./food";
+import type {Microbe} from "./microbe";
 
 export class Graphics {
 	private readonly optimized: boolean;
@@ -19,17 +18,18 @@ export class Graphics {
 	private readonly tsfHoverFill: number;
 
 	// Renderer
-	private readonly renderer: PIXI.AbstractRenderer;
+	private readonly renderer: PIXI.Renderer;
 
 	// Stages
 	private readonly stage: PIXI.Container;
 	private readonly scalingStage: PIXI.Container;
 
 	// Background
-	private readonly background = new PIXI.Sprite();
+	private readonly background: PIXI.Sprite;
+	private backgroundTexture?: PIXI.Texture;
 
 	// Microbes & food
-	private readonly microbesContainer = new PIXI.ParticleContainer();
+	private readonly microbesContainer: PIXI.ParticleContainer;
 	private readonly foodContainer: PIXI.ParticleContainer;
 	private readonly explosionsContainer: PIXI.ParticleContainer;
 
@@ -41,8 +41,24 @@ export class Graphics {
 	private hoverFillTexture?: PIXI.Texture;
 	private microbeTexture?: PIXI.Texture;
 	private foodTexture?: PIXI.Texture;
+	// Replaced textures, destroyed after the next render: until then a shader may still have them bound
+	private texturesToDestroy: (PIXI.Texture | undefined)[] = [];
 
-	constructor(optimized: boolean, debug: boolean) {
+	// The renderer is created asynchronously in pixi.js 8, so use Graphics.create() instead of the constructor.
+	static async create(optimized: boolean, debug: boolean) {
+		const fullResolution = window.devicePixelRatio || 1;
+		const lowResolution = fullResolution > 1 ? 1 : 0.5;
+		const renderer = await PIXI.autoDetectRenderer({
+			width: 800,
+			height: 800,
+			background: 0x0b0b20,
+			antialias: !optimized,
+			resolution: optimized ? lowResolution : fullResolution
+		});
+		return new Graphics(renderer, optimized, debug);
+	}
+
+	private constructor(renderer: PIXI.Renderer, optimized: boolean, debug: boolean) {
 		this.optimized = optimized;
 
 		// Parameters
@@ -56,22 +72,14 @@ export class Graphics {
 		this.tsfExplosion = 100;
 		this.tsfHover = 80;
 		this.tsfHoverFill = 80;
-		const fullResolution = window.devicePixelRatio || 1;
-		const lowResolution = fullResolution > 1 ? 1 : 0.5;
 
 		// Renderer
-		this.renderer = PIXI.autoDetectRenderer({
-			width: 800,
-			height: 800,
-			backgroundColor: 0x0b0b20,
-			antialias: !optimized,
-			resolution: optimized ? lowResolution : fullResolution
-		});
-		this.renderer.view.style.position = 'absolute';
-		this.renderer.view.style.top = '0';
-		this.renderer.view.style.width = '100%';
-		this.renderer.view.style.height = '100%';
-		document.body.appendChild(this.renderer.view);
+		this.renderer = renderer;
+		this.renderer.canvas.style.position = 'absolute';
+		this.renderer.canvas.style.top = '0';
+		this.renderer.canvas.style.width = '100%';
+		this.renderer.canvas.style.height = '100%';
+		document.body.appendChild(this.renderer.canvas);
 
 		// Stages
 		this.stage = new PIXI.Container();
@@ -84,75 +92,83 @@ export class Graphics {
 		this.scalingStage.addChild(this.background);
 
 		// Microbes & food
-		// this.microbesContainer = new PIXI.ParticleContainer(microbesLimit,
-		this.microbesContainer = new PIXI.ParticleContainer();
-		this.microbesContainer.setProperties({
-			scale: true,
-			position: true,
-			rotation: true,
-			alpha: !optimized
+		// Dynamic properties are uploaded every frame: "vertex" covers scale, "color" covers alpha.
+		this.microbesContainer = new PIXI.ParticleContainer({
+			dynamicProperties: {vertex: true, position: true, rotation: true, color: !optimized}
 		});
-		// this.foodContainer = new PIXI.ParticleContainer(foodLimit,
-		this.foodContainer = new PIXI.ParticleContainer();
-		this.foodContainer.setProperties({
-			scale: true,
-			position: true,
-			rotation: false,
-			alpha: !optimized
+		this.foodContainer = new PIXI.ParticleContainer({
+			dynamicProperties: {vertex: true, position: true, rotation: false, color: !optimized}
 		});
-		// this.explosionsContainer = new PIXI.ParticleContainer(explosionLimit,
-		this.explosionsContainer = new PIXI.ParticleContainer();
-		this.explosionsContainer.setProperties({
-			scale: true,
-			position: true,
-			rotation: false,
-			alpha: true
+		this.explosionsContainer = new PIXI.ParticleContainer({
+			dynamicProperties: {vertex: true, position: true, rotation: false, color: true}
 		});
 		this.scalingStage.addChild(this.microbesContainer);
 		this.scalingStage.addChild(this.foodContainer);
 		this.scalingStage.addChild(this.explosionsContainer);
 
 		// Text
-		this.statusText = new PIXI.Text('Loading...', {fontFamily: 'Arial', fontSize: 15, fill: 0x606060});
+		this.statusText = new PIXI.Text({text: 'Loading...', style: {fontFamily: 'Arial', fontSize: 15, fill: 0x606060}});
 		this.statusText.x = 10;
 		this.statusText.y = 80;
 		if (debug) this.stage.addChild(this.statusText);
 	}
 
-	static getMicrobeTexture(renderer: AbstractRenderer, tsf: number) {
+	// Render the drawing into a texture and free the drawing's own GPU data right away
+	static toTexture(renderer: PIXI.Renderer, g: PIXI.Graphics) {
+		const texture = renderer.generateTexture(g);
+		g.destroy();
+		return texture;
+	}
+
+	static getMicrobeTexture(renderer: PIXI.Renderer, tsf: number) {
 		const g = new PIXI.Graphics();
 
-		// Head
-		g.lineStyle(2 / 5 * tsf, 0xff0000, 1.0);
-		g.moveTo(0, 0);
-		g.lineTo(2 / 5 * tsf, 0);
+		function centerFeature(width: number, length: number, position: number, color: number) {
+			g.moveTo((position - 0.5 * length) * tsf, 0);
+			g.lineTo((position + 0.5 * length) * tsf, 0);
+			g.stroke({width: width * tsf, color});
+		}
+
+		function symmetricFeature(width: number, length: number, position: number, distance: number, color: number) {
+			g.moveTo((position - 0.5 * length) * tsf, -0.5 * distance * tsf);
+			g.lineTo((position + 0.5 * length) * tsf, -0.5 * distance * tsf);
+			g.moveTo((position - 0.5 * length) * tsf, 0.5 * distance * tsf);
+			g.lineTo((position + 0.5 * length) * tsf, 0.5 * distance * tsf);
+			g.stroke({width: width * tsf, color});
+		}
+
+		// Nose
+		centerFeature(2 / 5, 2 / 5, 1 / 5, 0xff0000)
+		symmetricFeature(0.25 / 5, 0.25 / 5, 1.75 / 5, 1.25 / 5, 0xb00000)
 
 		// Body
-		g.lineStyle(3 / 5 * tsf, 0x00ff00, 1.0);
-		g.moveTo(0, 0);
-		g.lineTo(-3 / 5 * tsf, 0);
+		centerFeature(3 / 5, 3 / 5, -1.5 / 5, 0x00ff00)
+		centerFeature(2 / 5, 2 / 5, -1.5 / 5, 0x90e000)
 
-		return renderer.generateTexture(g);
+		// Eyes
+		symmetricFeature(1.2 / 5, 1.2 / 5, 0 / 5, 1.3 / 5, 0xffffff)
+		symmetricFeature(0.5 / 5, 0.5 / 5, 0.35 / 5, 0.9 / 5, 0x000000)
+
+
+		return Graphics.toTexture(renderer, g);
 	}
 
-	static getFoodTexture(renderer: AbstractRenderer, tsf: number) {
+	static getFoodTexture(renderer: PIXI.Renderer, tsf: number) {
 		const g = new PIXI.Graphics();
 
-		g.lineStyle(0);
-		g.beginFill(0x9696ff, 1.0);
-		g.drawCircle(0, 0, 0.5 * tsf);
+		g.circle(0, 0, 0.5 * tsf);
+		g.fill({color: 0x9696ff, alpha: 1.0});
 
-		return renderer.generateTexture(g);
+		return Graphics.toTexture(renderer, g);
 	}
 
-	static getExplosionTexture(renderer: AbstractRenderer, tsf: number) {
+	static getExplosionTexture(renderer: PIXI.Renderer, tsf: number) {
 		const g = new PIXI.Graphics();
 
-		g.lineStyle(0);
-		g.beginFill(0xffffff, 1.0);
-		g.drawCircle(0, 0, 0.5 * tsf);
+		g.circle(0, 0, 0.5 * tsf);
+		g.fill({color: 0xffffff, alpha: 1.0});
 
-		return renderer.generateTexture(g);
+		return Graphics.toTexture(renderer, g);
 	}
 
 	static getBackgroundTexture(scaledRadius: number, borderSoftUnscaled: number, borderHardUnscaled: number) {
@@ -175,14 +191,13 @@ export class Graphics {
 		return PIXI.Texture.from(canvas);
 	}
 
-	static getHoverTexture(renderer: AbstractRenderer, tsf: number) {
+	static getHoverTexture(renderer: PIXI.Renderer, tsf: number) {
 		const g = new PIXI.Graphics();
 
-		g.lineStyle(0);
-		g.beginFill(0x9696ff, 0.2);
-		g.drawCircle(0, 0, 0.5 * tsf);
+		g.circle(0, 0, 0.5 * tsf);
+		g.fill({color: 0x9696ff, alpha: 0.2});
 
-		return renderer.generateTexture(g);
+		return Graphics.toTexture(renderer, g);
 	}
 
 	static getHoverFillTexture(tsf: number) {
@@ -208,7 +223,7 @@ export class Graphics {
 	}
 
 	getInteractive() {
-		return this.renderer.view;
+		return this.renderer.canvas;
 	}
 
 	resizeCanvas(hoverPos: any, microbes: Microbe[], food: Food[], worldWidth: number, worldHeight: number, radius: number, borderSoftRel: number, borderHardRel: number) {
@@ -244,8 +259,8 @@ export class Graphics {
 		sprite.rotation = microbe.orientation;
 		sprite.x = microbe.x;
 		sprite.y = microbe.y;
-		sprite.scale.x = (5 + microbe.size * 5 / 3) / (this.tsfMicrobe * this.textureSizeFactor);
-		sprite.scale.y = (5 + microbe.size * 5 / 3) / (this.tsfMicrobe * this.textureSizeFactor);
+		sprite.scaleX = (5 + microbe.size * 5 / 3) / (this.tsfMicrobe * this.textureSizeFactor);
+		sprite.scaleY = (5 + microbe.size * 5 / 3) / (this.tsfMicrobe * this.textureSizeFactor);
 
 		// Highlight
 		if (!this.optimized) {
@@ -260,10 +275,9 @@ export class Graphics {
 			let largeSpecialDiff = time - microbe.largeSpecial;
 			if (largeSpecialDiff >= 0 && largeSpecialDiff <= 1) {
 				if (!microbe.explosionSprite) {
-					const sprite = new PIXI.Sprite(this.explosionTexture);
-					sprite.anchor.set(0.5);
+					const sprite = new PIXI.Particle({texture: this.explosionTexture!, anchorX: 0.5, anchorY: 0.5});
 					microbe.explosionSprite = sprite;
-					this.explosionsContainer.addChild(sprite);
+					this.explosionsContainer.addParticle(sprite);
 				}
 
 				let largeSpecialFactor = 1 - largeSpecialDiff;
@@ -272,12 +286,11 @@ export class Graphics {
 				microbe.explosionSprite.x = microbe.x;
 				microbe.explosionSprite.y = microbe.y;
 				microbe.explosionSprite.alpha = largeSpecialFactor * largeSpecialFactor * largeSpecialFactor;
-				microbe.explosionSprite.scale.x = 2 * 40 * (1 - largeSpecialFactor) / (this.tsfExplosion * this.textureSizeFactor);
-				microbe.explosionSprite.scale.y = 2 * 40 * (1 - largeSpecialFactor) / (this.tsfExplosion * this.textureSizeFactor);
+				microbe.explosionSprite.scaleX = 2 * 40 * (1 - largeSpecialFactor) / (this.tsfExplosion * this.textureSizeFactor);
+				microbe.explosionSprite.scaleY = 2 * 40 * (1 - largeSpecialFactor) / (this.tsfExplosion * this.textureSizeFactor);
 			} else {
 				if (microbe.explosionSprite) {
-					this.explosionsContainer.removeChild(microbe.sprite);
-					microbe.explosionSprite.destroy();
+					this.explosionsContainer.removeParticle(microbe.explosionSprite);
 					delete microbe.explosionSprite;
 				}
 			}
@@ -288,8 +301,8 @@ export class Graphics {
 		const sprite = foodItem.sprite;
 		sprite.x = foodItem.x;
 		sprite.y = foodItem.y;
-		sprite.scale.x = 2 * (foodItem.sqrtSize + 1) / (this.tsfFood * this.textureSizeFactor);
-		sprite.scale.y = 2 * (foodItem.sqrtSize + 1) / (this.tsfFood * this.textureSizeFactor);
+		sprite.scaleX = 2 * (foodItem.sqrtSize + 1) / (this.tsfFood * this.textureSizeFactor);
+		sprite.scaleY = 2 * (foodItem.sqrtSize + 1) / (this.tsfFood * this.textureSizeFactor);
 
 		// Highlight
 		if (!this.optimized) {
@@ -347,36 +360,36 @@ export class Graphics {
 		}
 
 		this.renderer.render(this.stage);
+
+		for (const texture of this.texturesToDestroy) {
+			texture?.destroy(true);
+		}
+		this.texturesToDestroy = [];
 	}
 
 	addMicrobe(microbe: any) {
-		const sprite = new PIXI.Sprite(this.microbeTexture);
-		sprite.anchor.set(3 / 5, 0.5);
+		const sprite = new PIXI.Particle({texture: this.microbeTexture!, anchorX: 3 / 5, anchorY: 0.5});
 		microbe.sprite = sprite;
-		this.microbesContainer.addChild(sprite);
+		this.microbesContainer.addParticle(sprite);
 	}
 
 	removeMicrobe(microbe: any) {
-		this.microbesContainer.removeChild(microbe.sprite);
-		microbe.sprite.destroy();
+		this.microbesContainer.removeParticle(microbe.sprite);
 		delete microbe.sprite;
 		if (microbe.explosionSprite) {
-			this.explosionsContainer.removeChild(microbe.sprite);
-			microbe.explosionSprite.destroy();
+			this.explosionsContainer.removeParticle(microbe.explosionSprite);
 			delete microbe.explosionSprite;
 		}
 	}
 
 	addFood(foodItem: any) {
-		const sprite = new PIXI.Sprite(this.foodTexture);
-		sprite.anchor.set(0.5);
+		const sprite = new PIXI.Particle({texture: this.foodTexture!, anchorX: 0.5, anchorY: 0.5});
 		foodItem.sprite = sprite;
-		this.foodContainer.addChild(sprite);
+		this.foodContainer.addParticle(sprite);
 	}
 
 	removeFood(foodItem: any) {
-		this.foodContainer.removeChild(foodItem.sprite);
-		foodItem.sprite.destroy();
+		this.foodContainer.removeParticle(foodItem.sprite);
 		delete foodItem.sprite;
 	}
 
@@ -394,13 +407,15 @@ export class Graphics {
 	}
 
 	refreshTextures(hoverPos: any, microbes: any[], food: any[], scaledRadius: number, borderSoftRel: number, borderHardRel: number) {
-		if (this.explosionTexture) this.explosionTexture.destroy();
-		this.explosionTexture = Graphics.getExplosionTexture(this.renderer, Math.max(this.tsfExplosion * this.textureSizeFactor, 3));
+		this.texturesToDestroy.push(this.explosionTexture, this.hoverTexture, this.hoverFillTexture, this.microbeTexture, this.foodTexture, this.backgroundTexture);
 
-		if (this.hoverTexture) this.hoverTexture.destroy();
+		this.explosionTexture = Graphics.getExplosionTexture(this.renderer, Math.max(this.tsfExplosion * this.textureSizeFactor, 3));
 		this.hoverTexture = Graphics.getHoverTexture(this.renderer, Math.max(this.tsfHover * this.textureSizeFactor, 3));
-		if (this.hoverFillTexture) this.hoverFillTexture.destroy();
 		this.hoverFillTexture = Graphics.getHoverFillTexture(Math.max(this.tsfHoverFill * this.textureSizeFactor, 3));
+		this.microbeTexture = Graphics.getMicrobeTexture(this.renderer, Math.max(this.tsfMicrobe * this.textureSizeFactor, 3));
+		this.foodTexture = Graphics.getFoodTexture(this.renderer, Math.max(this.tsfFood * this.textureSizeFactor, 3));
+		this.backgroundTexture = Graphics.getBackgroundTexture(scaledRadius, borderSoftRel, borderHardRel);
+
 		for (let i in hoverPos) {
 			if (hoverPos.hasOwnProperty(i)) {
 				const p = hoverPos[i];
@@ -413,23 +428,25 @@ export class Graphics {
 			}
 		}
 
-		if (this.microbeTexture) this.microbeTexture.destroy();
-		this.microbeTexture = Graphics.getMicrobeTexture(this.renderer, Math.max(this.tsfMicrobe * this.textureSizeFactor, 3));
+		// A particle container draws all its particles with one shared texture, so switch it together with the particles
+		this.microbesContainer.texture = this.microbeTexture;
+		this.explosionsContainer.texture = this.explosionTexture;
 		for (let i = 0; i < microbes.length; i++) {
 			microbes[i].sprite.texture = this.microbeTexture;
 			if (microbes[i].explosionSprite) {
 				microbes[i].explosionSprite.texture = this.explosionTexture;
 			}
 		}
-
-		if (this.foodTexture) this.foodTexture.destroy();
-		this.foodTexture = Graphics.getFoodTexture(this.renderer, Math.max(this.tsfFood * this.textureSizeFactor, 3));
+		this.foodContainer.texture = this.foodTexture;
 		for (let i = 0; i < food.length; i++) {
 			food[i].sprite.texture = this.foodTexture;
 		}
+		// Re-upload the static particle properties (texture coordinates)
+		this.microbesContainer.update();
+		this.explosionsContainer.update();
+		this.foodContainer.update();
 
-		if (this.background.texture) this.background.texture.destroy();
-		this.background.texture = Graphics.getBackgroundTexture(scaledRadius, borderSoftRel, borderHardRel);
+		this.background.texture = this.backgroundTexture;
 	}
 
 	toWorldPos(x: number, y: number) {
