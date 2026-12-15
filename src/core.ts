@@ -63,7 +63,14 @@ export class Core {
 	private readonly microbesLimit = 1000;
 	private readonly foodLimit = 2000;
 
-	constructor() {
+	// Settings that need a reload to change
+	static async create() {
+		const optimized = localStorage.getItem('optimized') === 'true';
+		const debug = localStorage.getItem('debug') === 'true';
+		return new Core(await Graphics.create(optimized, debug), optimized, debug);
+	}
+
+	private constructor(graphics: Graphics, optimized: boolean, debug: boolean) {
 		// Parameters
 		this.timeFactor = 1;
 		this.worldSizeFactor = parseFloat(localStorage.getItem('worldSizeFactor') || "0.5");
@@ -96,12 +103,8 @@ export class Core {
 		this.drawLoad = new Information(30);
 		this.updateLoad = new Information(30);
 
-		// Permanent settings
-		const optimized = localStorage.getItem('optimized') === 'true';
-		const debug = localStorage.getItem('debug') === 'true';
-
 		// Initialize system
-		this.graphics = new Graphics(optimized, debug);
+		this.graphics = graphics;
 		this.overlay = new Overlay(this, optimized, debug);
 		Events.init(this, this.graphics.getInteractive());
 

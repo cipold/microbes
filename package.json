@@ -15,6 +15,6 @@
   },
   "dependencies": {
     "material-icons": "^1.13.14",
-    "pixi.js": "^6.5.10"
+    "pixi.js": "^8.23.0"
   }
 }
